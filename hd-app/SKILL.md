@@ -9,6 +9,7 @@ version: 1.0.0
 - 变量命名：camelCase (`userId`, `createdAt`)
 - 注释语言：中文
 - 错误处理：显式处理，不使用 panic
+- Repository 返回值命名：`mXXX`（如 `mLead`, `mCustomer`, `mContact`）
 
 ## 环境配置
 
