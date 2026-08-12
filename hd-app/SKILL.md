@@ -18,16 +18,52 @@ version: 1.0.0
 export GOPROXY=https://goproxy.cn,direct
 ```
 
-### Proto 文件
+### Proto 文件处理
 
-**关键标识**：目录含 `.HD_PROTO_REPO` = 源 proto 目录
+#### 目录权限
 
-| 目录 | 权限 |
+| 目录 | 权限 | 说明 |
+|------|------|------|
+| 源 proto（含 `.HD_PROTO_REPO` 或项目外 `common/proto/`） | ✅ 可修改 | proto 定义源头 |
+| `autogen/proto/` | ❌ 禁止修改 | 自动生成 |
+| `autogen/pb/` | ❌ 禁止修改 | 自动生成的 Go 代码 |
+
+#### 修改流程
+
+```
+编辑源 proto → hd gen pb → 更新 Go 引用代码 → go build 验证
+```
+
+**关键命令**：
+
+| 操作 | 命令 |
 |------|------|
-| 源 proto 目录（含 `.HD_PROTO_REPO`） | ✅ 可修改 |
-| `autogen/` | ❌ 禁止修改 |
+| 查找源 proto | `find . -name "*.proto" ! -path "*/autogen/*"` |
+| 生成代码 | `$(go env GOPATH)/bin/hd gen pb` |
+| 查找引用 | `rg "\.字段名\b" --type go -C 2 internal/` |
+| 验证编译 | `go build ./...` |
 
-**修改流程**：编辑源 proto → `hd gen pb` → autogen 自动更新
+#### 废弃字段处理
+
+修改源 proto 时，废弃字段**直接移除并重新编号**，不使用 `reserved` 保留：
+
+```protobuf
+// ✅ 正确：直接删除废弃字段，新增字段重新编号
+message UpdateShipment {
+  int64 id = 1;
+  optional ShipmentOrderStatus status = 3;
+  optional ExpressInfo express = 17;    // 新字段使用新编号
+  optional LogisticsInfo logistics = 18;
+}
+
+// ❌ 禁止：用 reserved 保留废弃字段的编号和名称
+message UpdateShipment {
+  reserved 5, 6, 10, 11, 12;
+  reserved "carrier", "tracking_no";
+}
+```
+
+移除字段后同步更新所有 Go 引用（`hd gen pb` → `go build ./...` 验证）。
 
 ### Python
 ```bash
@@ -44,6 +80,13 @@ python main.py              # ❌
 | sqlc ANY | 必须显式指定参数名：`ANY(sqlc.arg('user_ids')::int8[])` |
 | schema 修改后 | sqlboiler: `sqlboiler psql`；sqlc: `sqlc generate -f assets/sqlc.yml` |
 | 代码检查 | `golangci-lint run` 无错误警告才可继续 |
+
+### 代码生成命令
+
+| 命令 | 用途 | 执行位置 |
+|------|------|----------|
+| `sqlc generate` | 生成数据库代码 | `assets/` 目录或指定 `-f assets/sqlc.yml` |
+| `$(go env GOPATH)/bin/hd gen pb` | 生成 protobuf 代码 | 项目根目录 |
 
 ## 库使用优先级
 
@@ -64,6 +107,26 @@ message XXXObject {
   int32 version = 4; // 版本号
 }
 ```
+
+### 错误码规范
+
+**格式：`XXYYZZZ`**（App位置+10 + 模块首字母位置 + 序号）
+
+| App示例 | XX计算 | 模块示例 | YY计算 |
+|---------|--------|----------|--------|
+| UserCenter(U=21) | 21+10=31 | Account(A=1) | 01 |
+| Product(P=16) | 16+10=26 | Organization(O=15) | 15 |
+
+```protobuf
+enum Err {
+  UNKNOWN = 0;
+  UC_ACC_USER_NOT_REG = 3101001;   // 31 + 01 + 001
+  UC_ORG_NOT_FOUND = 3115001;     // 31 + 15 + 001
+  UC_TEAM_NO_PERM = 3120005;      // 31 + 20 + 005
+}
+```
+
+**Go引用：** `bizerr.FromProto(pb.Err_UC_ACC_USER_NOT_REG, "用户未注册")`
 
 ## Controller API
 
@@ -181,6 +244,39 @@ Status: sqlutil.ToNullInt32(int32(item.Status))  // 枚举需强转
 | 租户级 | `WHERE tid = $1` |
 | 混合 | `WHERE tid = 0 OR tid = $1` |
 
+### Sqlc查询参数顺序规范
+
+#### WHERE条件参数顺序
+- **强制要求**: 所有使用`tid`作为WHERE条件的查询，必须将`tid`作为第一个参数
+- **适用场景**: SELECT、UPDATE、DELETE语句的WHERE子句
+- **正确示例**:
+  ```sql
+  WHERE tid = sqlc.arg('tid')::int8 AND id = sqlc.arg('id')::int8
+  ```
+- **错误示例**:
+  ```sql
+  WHERE id = sqlc.arg('id')::int8 AND tid = sqlc.arg('tid')::int8
+  ```
+- **原因**: 
+  - 确保多租户数据隔离
+  - 优化索引利用率（组合索引遵循最左前缀原则）
+  - 提高查询性能
+
+#### 组合条件顺序优先级
+1. tid (租户ID) - 必须第一
+2. id (主键) - 第二位
+3. 其他业务字段 - 按选择性从高到低排列
+
+#### UPDATE语句特殊要求
+- WHERE条件必须包含`tid`和`id`
+- 乐观锁场景需包含`version`
+- 参数顺序: `tid` → `id` → `version`
+
+### 组合索引设计规范
+
+#### 索引创建原则
+- **tid优先**: 多租户系统的索引必须以`tid`开头
+
 ### 简化原则
 
 ```go
@@ -196,7 +292,9 @@ param := &db.Params{Tid: bizctx.GetTid(ctx)}
 
 修改完成后：
 - [ ] 注释中文、命名 camelCase
-- [ ] Proto 修改位置正确（含 `.HD_PROTO_REPO`）
+- [ ] Proto 修改位置正确（源 proto，非 autogen）
+- [ ] Proto 废弃字段直接移除，未添加 `reserved`
+- [ ] Proto 修改后已执行 `hd gen pb` 并更新 Go 引用
 - [ ] Python 用 `uv`
 - [ ] Controller/Service 复用通用类型
 - [ ] `golangci-lint run` 通过
